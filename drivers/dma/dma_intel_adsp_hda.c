@@ -23,9 +23,14 @@
  */
 
 #include <zephyr/drivers/dma.h>
+#include <zephyr/spinlock.h>
 
 #include "dma_intel_adsp_hda.h"
 #include <intel_adsp_hda.h>
+
+#if CONFIG_DMA_INTEL_ADSP_HDA_TIMING_L1_EXIT
+static struct k_spinlock hda_l1_exit_lock;
+#endif
 
 int intel_adsp_hda_dma_host_in_config(const struct device *dev,
 				       uint32_t channel,
@@ -183,6 +188,8 @@ int intel_adsp_hda_dma_host_reload(const struct device *dev, uint32_t channel,
 		return -EIO;
 	}
 
+	k_spinlock_key_t key = k_spin_lock(&hda_l1_exit_lock);
+
 	intel_adsp_force_dmi_l0_state();
 	switch (cfg->direction) {
 	case HOST_TO_MEMORY:
@@ -193,6 +200,7 @@ int intel_adsp_hda_dma_host_reload(const struct device *dev, uint32_t channel,
 
 		intel_adsp_hda_set_buffer_segment_ptr(cfg->base, cfg->regblock_size,
 						      channel, next_rp);
+		intel_adsp_hda_clear_buffer_interrupt(cfg->base, cfg->regblock_size, channel);
 		intel_adsp_hda_enable_buffer_interrupt(cfg->base, cfg->regblock_size, channel);
 		break;
 	case MEMORY_TO_HOST:
@@ -203,14 +211,18 @@ int intel_adsp_hda_dma_host_reload(const struct device *dev, uint32_t channel,
 
 		intel_adsp_hda_set_buffer_segment_ptr(cfg->base, cfg->regblock_size,
 						      channel, next_wp);
+		intel_adsp_hda_clear_buffer_interrupt(cfg->base, cfg->regblock_size, channel);
 		intel_adsp_hda_enable_buffer_interrupt(cfg->base, cfg->regblock_size, channel);
 		break;
 	default:
 		break;
 	}
-#endif
 
 	intel_adsp_hda_host_commit(cfg->base, cfg->regblock_size, channel, size);
+	k_spin_unlock(&hda_l1_exit_lock, key);
+#else
+	intel_adsp_hda_host_commit(cfg->base, cfg->regblock_size, channel, size);
+#endif
 
 	return 0;
 }
@@ -349,6 +361,16 @@ int intel_adsp_hda_dma_stop(const struct device *dev, uint32_t channel)
 		return 0;
 	}
 
+#if CONFIG_DMA_INTEL_ADSP_HDA_TIMING_L1_EXIT
+	if (cfg->direction == HOST_TO_MEMORY || cfg->direction == MEMORY_TO_HOST) {
+		k_spinlock_key_t key = k_spin_lock(&hda_l1_exit_lock);
+
+		intel_adsp_hda_disable_buffer_interrupt(cfg->base, cfg->regblock_size, channel);
+		intel_adsp_hda_clear_buffer_interrupt(cfg->base, cfg->regblock_size, channel);
+		k_spin_unlock(&hda_l1_exit_lock, key);
+	}
+#endif
+
 	intel_adsp_hda_disable(cfg->base, cfg->regblock_size, channel);
 
 	if (!WAIT_FOR(!intel_adsp_hda_is_enabled(cfg->base, cfg->regblock_size, channel), 1000,
@@ -467,6 +489,7 @@ void intel_adsp_hda_dma_isr(void)
 	 * Once such an interrupt arrives, the transfer has already started. If all expected
 	 * transfers have started, it is safe to allow the low power L1 state.
 	 */
+	k_spinlock_key_t key = k_spin_lock(&hda_l1_exit_lock);
 
 	for (i = 0; i < ARRAY_SIZE(host_dev); i++) {
 		dma_ctx = (struct dma_context *)host_dev[i]->data;
@@ -503,5 +526,7 @@ void intel_adsp_hda_dma_isr(void)
 	if (triggered_interrupts && expected_interrupts == 0) {
 		intel_adsp_allow_dmi_l1_state();
 	}
+
+	k_spin_unlock(&hda_l1_exit_lock, key);
 #endif
 }
